@@ -38,13 +38,14 @@ const (
 )
 
 type DNSRecord struct {
-	Name       string        `json:"name"`
-	Type       DNSRecordType `json:"type"`
-	TypeName   string        `json:"type_name"`
-	TTL        uint32        `json:"ttl"`
-	Data       interface{}   `json:"data"`
-	Section    string        `json:"section"`
-	Preference *uint16       `json:"preference,omitempty"`
+	Name          string        `json:"name"`
+	Type          DNSRecordType `json:"type"`
+	TypeName      string        `json:"type_name"`
+	TTL           uint32        `json:"ttl"`
+	Data          interface{}   `json:"data"`
+	Section       string        `json:"section"`
+	Preference    *uint16       `json:"preference,omitempty"`
+	Authoritative bool          `json:"authoritative,omitempty"`
 }
 
 type SOAData struct {
@@ -76,6 +77,29 @@ type DNSKEYData struct {
 	Protocol  uint8  `json:"protocol"`
 	Algorithm uint8  `json:"algorithm"`
 	Key       string `json:"key"`
+}
+
+type RRSIGData struct {
+	TypeCovered DNSRecordType `json:"type_covered"`
+	Algorithm   uint8         `json:"algorithm"`
+	Labels      uint8         `json:"labels"`
+	OriginalTTL uint32        `json:"original_ttl"`
+	Expiration  uint32        `json:"expiration"`
+	Inception   uint32        `json:"inception"`
+	KeyTag      uint16        `json:"key_tag"`
+	SignersName string        `json:"signers_name"`
+	Signature   string        `json:"signature"`
+}
+
+type NSECData struct {
+	NextDomain  string   `json:"next_domain"`
+	TypeBitMaps []string `json:"type_bitmaps"`
+}
+
+type HTTPSData struct {
+	Priority uint16                 `json:"priority"`
+	Target   string                 `json:"target"`
+	Params   map[string]interface{} `json:"params,omitempty"`
 }
 
 type DNSResolver struct {
@@ -143,7 +167,7 @@ func isValidLabel(label string) bool {
 	if len(label) == 0 || len(label) > 63 {
 		return false
 	}
-	
+
 	for i, r := range label {
 		if !unicode.IsLetter(r) && !unicode.IsDigit(r) && r != '-' && r != '_' {
 			return false
@@ -207,11 +231,11 @@ func (r *DNSResolver) BuildQuery(domain string, queryType DNSRecordType) ([]byte
 	edns[0] = 0
 	binary.BigEndian.PutUint16(edns[1:3], 41)
 	binary.BigEndian.PutUint16(edns[3:5], 4096)
+	var ttl uint32 = 0
 	if r.ValidateDNSSEC {
-		binary.BigEndian.PutUint32(edns[5:9], 0x80000000)
-	} else {
-		binary.BigEndian.PutUint32(edns[5:9], 0)
+		ttl |= 0x80000000
 	}
+	binary.BigEndian.PutUint32(edns[5:9], ttl)
 	binary.BigEndian.PutUint16(edns[9:11], 0)
 
 	query := append(header, qname...)
@@ -221,9 +245,9 @@ func (r *DNSResolver) BuildQuery(domain string, queryType DNSRecordType) ([]byte
 	return query, tid
 }
 
-func (r *DNSResolver) ParseName(data []byte, offset int) (string, int) {
+func (r *DNSResolver) ParseName(data []byte, offset int) (string, int, error) {
 	if offset >= len(data) {
-		panic("Offset beyond packet length")
+		return "", offset, fmt.Errorf("offset beyond packet length")
 	}
 
 	var labels []string
@@ -232,15 +256,20 @@ func (r *DNSResolver) ParseName(data []byte, offset int) (string, int) {
 	maxJumps := 20
 	jumpCount := 0
 	seenPointers := make(map[int]bool)
+	maxPointers := 100
 
 	for {
+		if len(seenPointers) > maxPointers {
+			return "", offset, fmt.Errorf("too many DNS pointers")
+		}
+
 		if seenPointers[offset] {
-			panic("DNS compression loop detected")
+			return "", offset, fmt.Errorf("DNS compression loop detected")
 		}
 		seenPointers[offset] = true
 
 		if offset >= len(data) {
-			panic("DNS packet parsing overflow")
+			return "", offset, fmt.Errorf("DNS packet parsing overflow")
 		}
 
 		length := int(data[offset])
@@ -251,11 +280,11 @@ func (r *DNSResolver) ParseName(data []byte, offset int) (string, int) {
 
 		if (length & 0xC0) == 0xC0 {
 			if offset+1 >= len(data) {
-				panic("Invalid DNS pointer offset")
+				return "", offset, fmt.Errorf("invalid DNS pointer offset")
 			}
 			pointer := int(binary.BigEndian.Uint16(data[offset:offset+2])) & 0x3FFF
 			if pointer >= len(data) {
-				panic("DNS pointer out of bounds")
+				return "", offset, fmt.Errorf("DNS pointer out of bounds")
 			}
 			if !jumped {
 				originalOffset = offset + 2
@@ -264,79 +293,87 @@ func (r *DNSResolver) ParseName(data []byte, offset int) (string, int) {
 			jumped = true
 			jumpCount++
 			if jumpCount > maxJumps {
-				panic("Too many DNS pointer jumps")
+				return "", offset, fmt.Errorf("too many DNS pointer jumps")
 			}
 			continue
 		}
 
 		offset++
 		if offset+length > len(data) {
-			panic("DNS label length exceeds packet size")
+			return "", offset, fmt.Errorf("DNS label length exceeds packet size")
 		}
 		labels = append(labels, string(data[offset:offset+length]))
 		offset += length
 	}
 
 	if jumped {
-		return strings.Join(labels, "."), originalOffset
+		return strings.Join(labels, "."), originalOffset, nil
 	}
-	return strings.Join(labels, "."), offset
+	return strings.Join(labels, "."), offset, nil
 }
 
-func (r *DNSResolver) ParseRecordData(rtype DNSRecordType, rdata []byte, packet []byte, rdataStart int) interface{} {
+func (r *DNSResolver) ParseRecordData(rtype DNSRecordType, rdata []byte, packet []byte, rdataStart int) (interface{}, error) {
 	defer func() {
-		if recover() != nil {
-		}
+		recover()
 	}()
 
 	switch rtype {
 	case DNSTypeA:
 		if len(rdata) != 4 {
-			return hex.EncodeToString(rdata)
+			return hex.EncodeToString(rdata), nil
 		}
-		return net.IP(rdata).String()
+		return net.IP(rdata).String(), nil
 
 	case DNSTypeAAAA:
 		if len(rdata) != 16 {
-			return hex.EncodeToString(rdata)
+			return hex.EncodeToString(rdata), nil
 		}
-		return net.IP(rdata).String()
+		return net.IP(rdata).String(), nil
 
 	case DNSTypeMX:
 		if len(rdata) < 3 {
-			panic("MX record too short")
+			return nil, fmt.Errorf("MX record too short")
 		}
 		preference := binary.BigEndian.Uint16(rdata[:2])
-		exchange, _ := r.ParseName(packet, rdataStart+2)
+		exchange, _, err := r.ParseName(packet, rdataStart+2)
+		if err != nil {
+			return nil, err
+		}
 		return map[string]interface{}{
 			"exchange":   exchange,
 			"preference": preference,
-		}
+		}, nil
 
 	case DNSTypeSRV:
 		if len(rdata) < 7 {
-			panic("SRV record too short")
+			return nil, fmt.Errorf("SRV record too short")
 		}
 		priority := binary.BigEndian.Uint16(rdata[:2])
 		weight := binary.BigEndian.Uint16(rdata[2:4])
 		port := binary.BigEndian.Uint16(rdata[4:6])
-		target, _ := r.ParseName(packet, rdataStart+6)
+		target, _, err := r.ParseName(packet, rdataStart+6)
+		if err != nil {
+			return nil, err
+		}
 		return SRVData{
 			Priority: priority,
 			Weight:   weight,
 			Port:     port,
 			Target:   target,
-		}
+		}, nil
 
 	case DNSTypeCNAME, DNSTypeNS, DNSTypePTR, DNSTypeDNAME:
-		name, _ := r.ParseName(packet, rdataStart)
-		return name
+		name, _, err := r.ParseName(packet, rdataStart)
+		if err != nil {
+			return nil, err
+		}
+		return name, nil
 
 	case DNSTypeTXT:
 		var parts []string
 		pos := 0
 		for pos < len(rdata) {
-			if pos+1 > len(rdata) {
+			if pos >= len(rdata) {
 				break
 			}
 			txtLen := int(rdata[pos])
@@ -347,14 +384,22 @@ func (r *DNSResolver) ParseRecordData(rtype DNSRecordType, rdata []byte, packet 
 			parts = append(parts, string(rdata[pos:pos+txtLen]))
 			pos += txtLen
 		}
-		return strings.Join(parts, "")
+		return parts, nil
 
 	case DNSTypeSOA:
 		offset := rdataStart
-		mname, offset := r.ParseName(packet, offset)
-		rname, offset := r.ParseName(packet, offset)
+		mname, newOffset, err := r.ParseName(packet, offset)
+		if err != nil {
+			return nil, err
+		}
+		offset = newOffset
+		rname, newOffset, err := r.ParseName(packet, offset)
+		if err != nil {
+			return nil, err
+		}
+		offset = newOffset
 		if offset+20 > len(packet) {
-			panic("SOA numeric fields truncated")
+			return nil, fmt.Errorf("SOA numeric fields truncated")
 		}
 		serial := binary.BigEndian.Uint32(packet[offset : offset+4])
 		refresh := binary.BigEndian.Uint32(packet[offset+4 : offset+8])
@@ -369,11 +414,11 @@ func (r *DNSResolver) ParseRecordData(rtype DNSRecordType, rdata []byte, packet 
 			Retry:   retry,
 			Expire:  expire,
 			Minimum: minimum,
-		}
+		}, nil
 
 	case DNSTypeDS:
 		if len(rdata) < 4 {
-			panic("DS record too short")
+			return nil, fmt.Errorf("DS record too short")
 		}
 		keyTag := binary.BigEndian.Uint16(rdata[:2])
 		algorithm := rdata[2]
@@ -384,11 +429,11 @@ func (r *DNSResolver) ParseRecordData(rtype DNSRecordType, rdata []byte, packet 
 			Algorithm:  algorithm,
 			DigestType: digestType,
 			Digest:     digest,
-		}
+		}, nil
 
 	case DNSTypeDNSKEY:
 		if len(rdata) < 4 {
-			panic("DNSKEY record too short")
+			return nil, fmt.Errorf("DNSKEY record too short")
 		}
 		flags := binary.BigEndian.Uint16(rdata[:2])
 		protocol := rdata[2]
@@ -399,16 +444,117 @@ func (r *DNSResolver) ParseRecordData(rtype DNSRecordType, rdata []byte, packet 
 			Protocol:  protocol,
 			Algorithm: algorithm,
 			Key:       key,
+		}, nil
+
+	case DNSTypeRRSIG:
+		if len(rdata) < 18 {
+			return nil, fmt.Errorf("RRSIG record too short")
 		}
+		typeCovered := DNSRecordType(binary.BigEndian.Uint16(rdata[:2]))
+		algorithm := rdata[2]
+		labels := rdata[3]
+		originalTTL := binary.BigEndian.Uint32(rdata[4:8])
+		expiration := binary.BigEndian.Uint32(rdata[8:12])
+		inception := binary.BigEndian.Uint32(rdata[12:16])
+		keyTag := binary.BigEndian.Uint16(rdata[16:18])
+		signersName, _, err := r.ParseName(packet, rdataStart+18)
+		if err != nil {
+			return nil, err
+		}
+		nameLength := 0
+		tempOffset := rdataStart + 18
+		for {
+			if tempOffset >= len(packet) {
+				break
+			}
+			length := int(packet[tempOffset])
+			if length == 0 {
+				nameLength = tempOffset - (rdataStart + 18) + 1
+				break
+			}
+			if (length & 0xC0) == 0xC0 {
+				nameLength = tempOffset - (rdataStart + 18) + 2
+				break
+			}
+			tempOffset += 1 + length
+		}
+		signature := hex.EncodeToString(rdata[18+nameLength:])
+		return RRSIGData{
+			TypeCovered: typeCovered,
+			Algorithm:   algorithm,
+			Labels:      labels,
+			OriginalTTL: originalTTL,
+			Expiration:  expiration,
+			Inception:   inception,
+			KeyTag:      keyTag,
+			SignersName: signersName,
+			Signature:   signature,
+		}, nil
+
+	case DNSTypeNSEC:
+		if len(rdata) < 2 {
+			return nil, fmt.Errorf("NSEC record too short")
+		}
+		nextDomain, _, err := r.ParseName(packet, rdataStart)
+		if err != nil {
+			return nil, err
+		}
+		var types []string
+		bitmapPos := rdataStart + len(rdata) - (len(rdata) - (rdataStart - rdataStart))
+		for pos := bitmapPos; pos < len(packet) && pos < rdataStart+len(rdata); {
+			if pos+2 > len(packet) {
+				break
+			}
+			window := packet[pos]
+			bitmapLen := packet[pos+1]
+			pos += 2
+			if pos+int(bitmapLen) > len(packet) {
+				break
+			}
+			for i := 0; i < int(bitmapLen); i++ {
+				bitmap := packet[pos+i]
+				for bit := 0; bit < 8; bit++ {
+					if bitmap&(1<<uint(7-bit)) != 0 {
+						typeNum := int(window)*256 + i*8 + bit
+						typeName := dnsTypeToString[DNSRecordType(typeNum)]
+						if typeName != "" {
+							types = append(types, typeName)
+						} else {
+							types = append(types, fmt.Sprintf("TYPE%d", typeNum))
+						}
+					}
+				}
+			}
+			pos += int(bitmapLen)
+		}
+		return NSECData{
+			NextDomain:  nextDomain,
+			TypeBitMaps: types,
+		}, nil
+
+	case DNSTypeHTTPS:
+		if len(rdata) < 4 {
+			return nil, fmt.Errorf("HTTPS record too short")
+		}
+		priority := binary.BigEndian.Uint16(rdata[:2])
+		target, _, err := r.ParseName(packet, rdataStart+2)
+		if err != nil {
+			return nil, err
+		}
+		return HTTPSData{
+			Priority: priority,
+			Target:   target,
+			Params:   make(map[string]interface{}),
+		}, nil
 
 	default:
-		return hex.EncodeToString(rdata)
+		return hex.EncodeToString(rdata), nil
 	}
 }
 
-func (r *DNSResolver) ParseResponse(data []byte, tid uint16) []DNSRecord {
+func (r *DNSResolver) ParseResponse(data []byte, tid uint16) ([]DNSRecord, error) {
 	if len(data) < 12 {
-		panic("DNS response too short")
+		return nil, fmt.Errorf("DNS response too short")
 	}
 
 	respTid := binary.BigEndian.Uint16(data[0:2])
@@ -417,41 +563,46 @@ func (r *DNSResolver) ParseResponse(data []byte, tid uint16) []DNSRecord {
 	ancount := binary.BigEndian.Uint16(data[6:8])
 	nscount := binary.BigEndian.Uint16(data[8:10])
 	arcount := binary.BigEndian.Uint16(data[10:12])
+	aa := (flags >> 10) & 1
+	rcode := flags & 0xF
 
 	if respTid != tid {
-		panic("Transaction ID mismatch")
+		return nil, fmt.Errorf("transaction ID mismatch")
 	}
 	if (flags>>15)&1 != 1 {
-		panic("Not a DNS response")
+		return nil, fmt.Errorf("not a DNS response")
 	}
 
 	totalRRs := int(qdcount) + int(ancount) + int(nscount) + int(arcount)
 	if totalRRs > 1000 {
-		panic("Excessive RR count")
+		return nil, fmt.Errorf("excessive RR count: %d", totalRRs)
 	}
 
-	rcode := flags & 0xF
 	if rcode != 0 {
 		errorCodes := map[uint16]string{
 			0: "NOERROR", 1: "FORMERR", 2: "SERVFAIL", 3: "NXDOMAIN",
 			4: "NOTIMP", 5: "REFUSED", 6: "YXDOMAIN", 7: "YXRRSET",
 			8: "NXRRSET", 9: "NOTAUTH", 10: "NOTZONE",
 		}
-		panic("DNS error: " + errorCodes[rcode])
+		return nil, fmt.Errorf("DNS error: %s", errorCodes[rcode])
 	}
 
 	truncated := (flags>>9)&1 == 1
 	if truncated && !r.UseTCP {
-		fmt.Fprintf(os.Stderr, "Warning: Response truncated (TC=1), consider using TCP\n")
+		fmt.Fprintf(os.Stderr, "Warning: Response truncated, consider using TCP\n")
 	}
 
 	var records []DNSRecord
 	offset := 12
 
 	for i := 0; i < int(qdcount); i++ {
-		_, offset = r.ParseName(data, offset)
+		var err error
+		_, offset, err = r.ParseName(data, offset)
+		if err != nil {
+			return nil, err
+		}
 		if offset+4 > len(data) {
-			panic("Question section truncated")
+			return nil, fmt.Errorf("question section truncated")
 		}
 		offset += 4
 	}
@@ -467,11 +618,14 @@ func (r *DNSResolver) ParseResponse(data []byte, tid uint16) []DNSRecord {
 
 	for _, section := range sections {
 		for i := 0; i < int(section.count); i++ {
-			name, newOffset := r.ParseName(data, offset)
+			name, newOffset, err := r.ParseName(data, offset)
+			if err != nil {
+				return nil, err
+			}
 			offset = newOffset
 
 			if offset+10 > len(data) {
-				panic("RR header exceeds packet size")
+				return nil, fmt.Errorf("RR header exceeds packet size")
 			}
 
 			rtype := DNSRecordType(binary.BigEndian.Uint16(data[offset : offset+2]))
@@ -481,7 +635,7 @@ func (r *DNSResolver) ParseResponse(data []byte, tid uint16) []DNSRecord {
 			offset += 10
 
 			if offset+int(rdlength) > len(data) {
-				panic("RR data exceeds packet size")
+				return nil, fmt.Errorf("RR data exceeds packet size")
 			}
 
 			rdata := data[offset : offset+int(rdlength)]
@@ -492,19 +646,24 @@ func (r *DNSResolver) ParseResponse(data []byte, tid uint16) []DNSRecord {
 				continue
 			}
 
-			parsedData := r.ParseRecordData(rtype, rdata, data, rdataStart)
+			parsedData, err := r.ParseRecordData(rtype, rdata, data, rdataStart)
+			if err != nil {
+				return nil, err
+			}
+
 			typeName := dnsTypeToString[rtype]
 			if typeName == "" {
 				typeName = fmt.Sprintf("TYPE%d", rtype)
 			}
 
 			record := DNSRecord{
-				Name:     name,
-				Type:     rtype,
-				TypeName: typeName,
-				TTL:      ttl,
-				Data:     parsedData,
-				Section:  section.name,
+				Name:          name,
+				Type:          rtype,
+				TypeName:      typeName,
+				TTL:           ttl,
+				Data:          parsedData,
+				Section:       section.name,
+				Authoritative: aa == 1,
 			}
 
 			if rtype == DNSTypeMX {
@@ -519,7 +678,7 @@ func (r *DNSResolver) ParseResponse(data []byte, tid uint16) []DNSRecord {
 		}
 	}
 
-	return records
+	return records, nil
 }
 
 func (r *DNSResolver) SendQuery(query []byte, server string) ([]byte, error) {
@@ -569,9 +728,13 @@ func (r *DNSResolver) SendQuery(query []byte, server string) ([]byte, error) {
 	}
 }
 
-func (r *DNSResolver) ProcessRecords(records []DNSRecord, domain string, queryType DNSRecordType, server string, followCnames bool) []DNSRecord {
+func (r *DNSResolver) ProcessRecords(records []DNSRecord, domain string, queryType DNSRecordType, server string, followCnames bool, redirectCount int) ([]DNSRecord, error) {
 	if queryType == DNSTypeANY {
-		return records
+		return records, nil
+	}
+
+	if redirectCount > r.MaxRedirects {
+		return nil, fmt.Errorf("maximum CNAME redirects exceeded (%d)", r.MaxRedirects)
 	}
 
 	var targetRecords, cnameRecords []DNSRecord
@@ -585,19 +748,22 @@ func (r *DNSResolver) ProcessRecords(records []DNSRecord, domain string, queryTy
 	}
 
 	if len(targetRecords) > 0 {
-		return targetRecords
+		return targetRecords, nil
 	} else if followCnames && len(cnameRecords) > 0 {
-		cnameTarget := cnameRecords[0].Data.(string)
+		cnameTarget, ok := cnameRecords[0].Data.(string)
+		if !ok {
+			return nil, fmt.Errorf("invalid CNAME data type")
+		}
 		fmt.Fprintf(os.Stderr, "Following CNAME %s -> %s\n", domain, cnameTarget)
-		return r.Resolve(cnameTarget, queryType, server, true)
+		return r.Resolve(cnameTarget, queryType, server, true, redirectCount+1)
 	}
 
-	return nil
+	return nil, nil
 }
 
-func (r *DNSResolver) Resolve(domain string, queryType interface{}, server string, followCnames bool) []DNSRecord {
+func (r *DNSResolver) Resolve(domain string, queryType interface{}, server string, followCnames bool, redirectCount int) ([]DNSRecord, error) {
 	if !r.IsValidDomain(domain) {
-		panic("Invalid domain format: " + domain)
+		return nil, fmt.Errorf("invalid domain format: %s", domain)
 	}
 
 	var qType DNSRecordType
@@ -606,24 +772,32 @@ func (r *DNSResolver) Resolve(domain string, queryType interface{}, server strin
 		var ok bool
 		qType, ok = dnsTypeMap[strings.ToUpper(v)]
 		if !ok {
-			panic("Unsupported query type: " + v)
+			return nil, fmt.Errorf("unsupported query type: %s", v)
 		}
 	case DNSRecordType:
 		qType = v
 	case []string:
 		var results []DNSRecord
 		for _, qt := range v {
-			results = append(results, r.Resolve(domain, qt, server, followCnames)...)
+			recs, err := r.Resolve(domain, qt, server, followCnames, redirectCount)
+			if err != nil {
+				return nil, err
+			}
+			results = append(results, recs...)
 		}
-		return results
+		return results, nil
 	case []DNSRecordType:
 		var results []DNSRecord
 		for _, qt := range v {
-			results = append(results, r.Resolve(domain, qt, server, followCnames)...)
+			recs, err := r.Resolve(domain, qt, server, followCnames, redirectCount)
+			if err != nil {
+				return nil, err
+			}
+			results = append(results, recs...)
 		}
-		return results
+		return results, nil
 	default:
-		panic("Invalid query type")
+		return nil, fmt.Errorf("invalid query type")
 	}
 
 	servers := r.DefaultServers
@@ -653,17 +827,27 @@ func (r *DNSResolver) Resolve(domain string, queryType interface{}, server strin
 				continue
 			}
 
-			records := r.ParseResponse(data, tid)
+			records, err := r.ParseResponse(data, tid)
+			if err != nil {
+				lastErrors = append(lastErrors, fmt.Sprintf("%s: %v", currentServer, err))
+				continue
+			}
+
 			if len(records) == 0 {
 				lastErrors = append(lastErrors, fmt.Sprintf("%s: No records in response", currentServer))
 				continue
 			}
 
-			finalRecords := r.ProcessRecords(records, domain, qType, currentServer, followCnames)
+			finalRecords, err := r.ProcessRecords(records, domain, qType, currentServer, followCnames, redirectCount)
+			if err != nil {
+				lastErrors = append(lastErrors, fmt.Sprintf("%s: %v", currentServer, err))
+				continue
+			}
+
 			if finalRecords != nil {
-				fmt.Fprintf(os.Stderr, "Resolved %s (%v) via %s in %v\n", 
+				fmt.Fprintf(os.Stderr, "Resolved %s (%v) via %s in %v\n",
 					domain, qType, currentServer, time.Since(startTime))
-				return finalRecords
+				return finalRecords, nil
 			}
 
 			lastErrors = append(lastErrors, fmt.Sprintf("%s: No matching records", currentServer))
@@ -678,17 +862,14 @@ func (r *DNSResolver) Resolve(domain string, queryType interface{}, server strin
 		}
 	}
 
-	panic("All attempts failed. Errors: " + strings.Join(lastErrors, ", "))
+	return nil, fmt.Errorf("all attempts failed. Errors: %s", strings.Join(lastErrors, ", "))
 }
 
-func (r *DNSResolver) Query(domain string, queryType interface{}, server string, verbose bool, jsonOutput bool, followCnames bool) {
-	defer func() {
-		if err := recover(); err != nil {
-			fmt.Fprintf(os.Stderr, "\nError resolving %s: %v\n\n", domain, err)
-		}
-	}()
-
-	records := r.Resolve(domain, queryType, server, followCnames)
+func (r *DNSResolver) Query(domain string, queryType interface{}, server string, verbose bool, jsonOutput bool, followCnames bool) error {
+	records, err := r.Resolve(domain, queryType, server, followCnames, 0)
+	if err != nil {
+		return err
+	}
 
 	if jsonOutput {
 		var qtypeStr interface{}
@@ -714,7 +895,7 @@ func (r *DNSResolver) Query(domain string, queryType interface{}, server string,
 		}
 		jsonData, _ := json.MarshalIndent(result, "", "  ")
 		fmt.Println(string(jsonData))
-		return
+		return nil
 	}
 
 	var typeStr string
@@ -750,7 +931,11 @@ func (r *DNSResolver) Query(domain string, queryType interface{}, server string,
 			fmt.Printf("\n;; %s Section:\n", strings.Title(secName))
 			for _, rec := range sections[secName] {
 				if verbose {
-					fmt.Printf("%s\t%d\tIN\t%s\t%v\n", rec.Name, rec.TTL, rec.TypeName, rec.Data)
+					auth := ""
+					if rec.Authoritative {
+						auth = " [AA]"
+					}
+					fmt.Printf("%s\t%d\tIN\t%s%s\t%v\n", rec.Name, rec.TTL, rec.TypeName, auth, rec.Data)
 				} else {
 					fmt.Printf("%v\n", rec.Data)
 				}
@@ -758,6 +943,8 @@ func (r *DNSResolver) Query(domain string, queryType interface{}, server string,
 		}
 	}
 	fmt.Println()
+
+	return nil
 }
 
 func (r *DNSResolver) GetStats() map[string]int {
@@ -770,10 +957,10 @@ func (r *DNSResolver) GetStats() map[string]int {
 	return stats
 }
 
-func validateServerString(serverStr string) string {
+func validateServerString(serverStr string) (string, error) {
 	parts := strings.Split(serverStr, ":")
 	if len(parts) == 0 || len(parts) > 2 {
-		panic("Invalid server format: " + serverStr)
+		return "", fmt.Errorf("invalid server format: %s", serverStr)
 	}
 
 	ip := parts[0]
@@ -783,36 +970,36 @@ func validateServerString(serverStr string) string {
 	}
 
 	if net.ParseIP(ip) == nil {
-		panic("Invalid IP address: " + ip)
+		return "", fmt.Errorf("invalid IP address: %s", ip)
 	}
 
 	if p, err := strconv.Atoi(port); err != nil || p <= 0 || p > 65535 {
-		panic("Invalid port number: " + port)
+		return "", fmt.Errorf("invalid port number: %s", port)
 	}
 
-	return ip + ":" + port
+	return ip + ":" + port, nil
 }
 
 func main() {
 	rand.Seed(time.Now().UnixNano())
 
 	var (
-		domain          string
-		queryType       string
-		server          string
-		useTCP          bool
-		validateDNSSEC  bool
-		noFollowCnames  bool
-		verbose         bool
-		jsonOutput      bool
-		debug           bool
+		domain         string
+		queryType      string
+		server         string
+		useTCP         bool
+		validateDNSSEC bool
+		noFollowCnames bool
+		verbose        bool
+		jsonOutput     bool
+		debug          bool
 	)
 
 	flag.StringVar(&domain, "domain", "", "Domain name to query")
-	flag.StringVar(&queryType, "type", "A", "DNS record type (A, AAAA, MX, etc.) or comma-separated list")
+	flag.StringVar(&queryType, "type", "A", "DNS record type or comma-separated list")
 	flag.StringVar(&server, "server", "", "Specific DNS server (ip:port)")
 	flag.BoolVar(&useTCP, "tcp", false, "Use TCP instead of UDP")
-	flag.BoolVar(&validateDNSSEC, "dnssec", false, "Set DO bit (request DNSSEC records)")
+	flag.BoolVar(&validateDNSSEC, "dnssec", false, "Set DO bit")
 	flag.BoolVar(&noFollowCnames, "no-follow-cnames", false, "Disable following CNAME records")
 	flag.BoolVar(&verbose, "verbose", false, "Verbose output")
 	flag.BoolVar(&jsonOutput, "json", false, "Output in JSON format")
@@ -829,16 +1016,14 @@ func main() {
 		}
 	}
 
-	defer func() {
-		if err := recover(); err != nil {
+	var validatedServer string
+	var err error
+	if server != "" {
+		validatedServer, err = validateServerString(server)
+		if err != nil {
 			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
 			os.Exit(1)
 		}
-	}()
-
-	var validatedServer string
-	if server != "" {
-		validatedServer = validateServerString(server)
 	}
 
 	var queryTypes interface{}
@@ -853,9 +1038,13 @@ func main() {
 	resolver.ValidateDNSSEC = validateDNSSEC
 
 	if debug {
-		fmt.Fprintf(os.Stderr, "Debug: Resolving %s type %s via %s\n", 
+		fmt.Fprintf(os.Stderr, "Debug: Resolving %s type %s via %s\n",
 			domain, queryType, validatedServer)
 	}
 
-	resolver.Query(domain, queryTypes, validatedServer, verbose, jsonOutput, !noFollowCnames)
+	err = resolver.Query(domain, queryTypes, validatedServer, verbose, jsonOutput, !noFollowCnames)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+		os.Exit(1)
+	}
 }
